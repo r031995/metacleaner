@@ -25,6 +25,8 @@ public sealed class SaveOptions
     public bool CleanEmbedded { get; set; } = true;
     public bool OfficeLikeZip { get; set; } = true;
     public bool StripAiUtm { get; set; } = true;
+    /// <summary>Убрать путь к шаблону Word и настройки печати с именем принтера.</summary>
+    public bool RemoveLocalTraces { get; set; } = true;
     public bool RemoveZoneId { get; set; } = true;
     public bool SetFileTimes { get; set; } = true;
     public bool OfficeResave { get; set; }
@@ -208,6 +210,9 @@ public static class Cleaner
             }
             if (n > 0) res.Actions.Add((nested ? "  во встроенном объекте: " : "") + $"очищено изображений: {n}");
         }
+
+        if (o.RemoveLocalTraces && !nested)
+            res.Actions.AddRange(Traces.Clean(p));
 
         if (o.StripAiUtm)
         {

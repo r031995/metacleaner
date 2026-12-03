@@ -17,3 +17,9 @@ jobs:
         run: dotnet build MetaCleaner.sln -c Release
       - name: Test
         run: dotnet test tests/MetaCleaner.Tests -c Release --no-build
+      - name: Publish exe
+        run: dotnet publish src/App -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -o dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MetaCleaner-exe
+          path: dist/MetaCleaner.exe
