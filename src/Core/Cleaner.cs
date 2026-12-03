@@ -7,6 +7,14 @@ public sealed class SaveOptions
     /// <summary>true — перезаписать исходные файлы; false — копии в папку <see cref="OutputFolderName"/>.</summary>
     public bool InPlace { get; set; }
     public bool MakeBackup { get; set; } = true;
+    /// <summary>
+    /// Куда класть резервные копии при перезаписи. По умолчанию — не рядом с документом
+    /// (там копия со старыми метаданными легко уходит вместе с папкой), а в
+    /// %LOCALAPPDATA%\MetaCleaner\Backups\ГГГГММДД-ЧЧММСС\.
+    /// </summary>
+    public string BackupFolder { get; set; } = DefaultBackupFolder;
+    public static string DefaultBackupFolder => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MetaCleaner", "Backups");
     public string OutputFolderName { get; set; } = "cleaned";
 
     public bool RemoveCustom { get; set; } = true;
@@ -53,14 +61,22 @@ public static class Cleaner
         // проверить даты и числа до каких-либо изменений файлов
         PropsIO.Write(OoxmlPackage.Load(src), props, kind);
 
+        // Копия исходника для отката. При перезаписи без резервной копии она временная:
+        // иначе ошибка после пересохранения через Office оставила бы исходник изменённым.
+        string? rollback = null;
         if (o.InPlace)
         {
             if (o.MakeBackup)
             {
-                var bak = src + ".bak";
-                if (File.Exists(bak)) bak = $"{src}.{DateTime.Now:yyyyMMdd-HHmmss}.bak";
-                File.Copy(src, bak);
-                res.BackupPath = bak;
+                rollback = BackupPathFor(src, o.BackupFolder);
+                Directory.CreateDirectory(Path.GetDirectoryName(rollback)!);
+                File.Copy(src, rollback);
+                res.BackupPath = rollback;
+            }
+            else
+            {
+                rollback = Path.Combine(Path.GetTempPath(), $"metacleaner-{Guid.NewGuid():N}{Path.GetExtension(src)}");
+                File.Copy(src, rollback);
             }
         }
         else
@@ -111,9 +127,9 @@ public static class Cleaner
         catch
         {
             try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
-            if (o.InPlace && res.BackupPath != null)
+            if (o.InPlace && rollback != null)
             {
-                try { File.Copy(res.BackupPath, src, overwrite: true); } catch { }
+                try { File.Copy(rollback, src, overwrite: true); } catch { }
             }
             else if (!o.InPlace)
             {
@@ -121,7 +137,25 @@ public static class Cleaner
             }
             throw;
         }
+        finally
+        {
+            if (rollback != null && res.BackupPath == null)
+                try { File.Delete(rollback); } catch { }
+        }
         return res;
+    }
+
+    static readonly string Session = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+
+    /// <summary>Путь резервной копии: папка запуска программы + имя файла (с номером, если занято).</summary>
+    public static string BackupPathFor(string src, string backupFolder)
+    {
+        var dir = Path.Combine(backupFolder, Session);
+        var name = Path.GetFileNameWithoutExtension(src);
+        var ext = Path.GetExtension(src);
+        var path = Path.Combine(dir, name + ext);
+        for (int i = 2; File.Exists(path); i++) path = Path.Combine(dir, $"{name} ({i}){ext}");
+        return path;
     }
 
     static void CleanPackage(OoxmlPackage p, DocKind kind, DocProps props, SaveOptions o, SaveResult res, bool nested)
@@ -134,7 +168,8 @@ public static class Cleaner
             var tr = new TextFixReport();
             TextFixer.Apply(p, kind, props, o.Text, tr);
             if (tr.Dashes > 0) res.Actions.Add($"заменено длинных тире: {tr.Dashes}");
-            if (tr.Markdown > 0) res.Actions.Add($"убрано разметки Markdown: {tr.Markdown}");
+            if (tr.Markdown > 0) res.Actions.Add($"разметка Markdown превращена в оформление: {tr.Markdown}");
+            if (tr.Tables > 0) res.Actions.Add($"таблицы Markdown превращены в таблицы Word: {tr.Tables}");
             if (tr.Placeholders > 0) res.Actions.Add($"заполнено шаблонов: {tr.Placeholders}");
             if (tr.AltTexts > 0) res.Actions.Add($"очищено alt-текстов и имён картинок: {tr.AltTexts}");
             if (tr.RemovedParagraphs.Count > 0)

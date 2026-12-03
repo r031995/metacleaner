@@ -156,6 +156,19 @@ public sealed class OoxmlPackage
         SetXml("[Content_Types].xml", x);
     }
 
+    /// <summary>Добавляет тип содержимого по расширению, если его нет (например, для новых .rels).</summary>
+    public void EnsureDefault(string extension, string contentType)
+    {
+        var x = Xml("[Content_Types].xml");
+        if (x?.Root == null) return;
+        var ns = XNamespace.Get(NsCt);
+        if (x.Root.Elements(ns + "Default").Any(e =>
+                string.Equals((string?)e.Attribute("Extension"), extension, StringComparison.OrdinalIgnoreCase))) return;
+        x.Root.AddFirst(new XElement(ns + "Default", new XAttribute("Extension", extension),
+            new XAttribute("ContentType", contentType)));
+        SetXml("[Content_Types].xml", x);
+    }
+
     public void RemoveOverride(string partName)
     {
         var x = Xml("[Content_Types].xml");
