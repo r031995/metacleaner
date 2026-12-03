@@ -27,6 +27,24 @@ public sealed class TextFixOptions
     public bool AnyText => FixDashes || RemoveMarkdown || RemoveChatPhrases || FillPlaceholders;
 }
 
+/// <summary>Как размечен текст в части: Word (w:p), DrawingML (a:p — слайды, диаграммы, SmartArt), ячейки Excel.</summary>
+public enum TextSyntax { Word, Drawing, Sheet }
+
+/// <summary>Абзац текста для проверки: Main — основной текст (тело, слайды, ячейки).</summary>
+public sealed record TextParagraph(string Text, bool[] Mono, bool Main, string Part)
+{
+    /// <summary>Длинные тире, которые программа заменит (в коде моноширинным шрифтом — нет).</summary>
+    public int FixableDashes
+    {
+        get
+        {
+            int n = 0;
+            for (int i = 0; i < Text.Length; i++) if (Text[i] == '—' && !Mono[i]) n++;
+            return n;
+        }
+    }
+}
+
 public sealed class TextFixReport
 {
     public int Dashes, Markdown, Placeholders, AltTexts, Tables;
@@ -89,6 +107,59 @@ public static class TextFixer
             _ => n == "xl/sharedstrings.xml" || n.StartsWith("xl/comments"),
         };
     }
+
+    /// <summary>
+    /// Части с текстом и то, как в них устроен текст. Основные — тело документа, слайды, заметки,
+    /// ячейки: там правится всё. Дополнительные — диаграммы, SmartArt, макеты и образцы слайдов,
+    /// примечания PowerPoint, фигуры на листах Excel: там заменяются тире и убирается Markdown,
+    /// а фразы чата и шаблоны [Ваше имя] не трогаются.
+    /// Проверка (Inspector) смотрит ровно эти же части, поэтому после чистки не остаётся
+    /// предупреждений о том, что программа и не пыталась исправить.
+    /// </summary>
+    public static (TextSyntax Syntax, bool Main)? ClassifyPart(string name, DocKind kind)
+    {
+        var n = name.ToLowerInvariant();
+        if (!n.EndsWith(".xml")) return null;
+        if (IsTextPart(name, kind))
+            return (kind switch { DocKind.Word => TextSyntax.Word, DocKind.PowerPoint => TextSyntax.Drawing, _ => TextSyntax.Sheet }, true);
+        string[] extra = kind switch
+        {
+            DocKind.Word => new[] { "word/charts/chart", "word/diagrams/data", "word/diagrams/drawing" },
+            DocKind.PowerPoint => new[] { "ppt/charts/chart", "ppt/diagrams/data", "ppt/diagrams/drawing", "ppt/slidelayouts/slidelayout",
+                                          "ppt/slidemasters/slidemaster", "ppt/notesmasters/notesmaster", "ppt/comments/modernComment".ToLowerInvariant() },
+            _ => new[] { "xl/charts/chart", "xl/diagrams/data", "xl/diagrams/drawing", "xl/drawings/drawing" },
+        };
+        return extra.Any(n.StartsWith) && !n.Contains("/_rels/") ? (TextSyntax.Drawing, false) : null;
+    }
+
+    /// <summary>
+    /// Текст всех частей (основных и дополнительных) по абзацам — для проверки.
+    /// Mono — символы, набранные моноширинным шрифтом (код): тире и разметку в них программа не правит.
+    /// </summary>
+    public static List<TextParagraph> ReadText(OoxmlPackage p, DocKind kind)
+    {
+        var list = new List<TextParagraph>();
+        foreach (var e in p.Entries.ToList())
+        {
+            if (ClassifyPart(e.Name, kind) is not { } cls) continue;
+            XDocument? doc;
+            try { doc = p.Xml(e.Name); } catch { continue; }
+            if (doc?.Root == null) continue;
+            var syn = Syntax(cls.Syntax);
+            foreach (var (para, nodes) in Paragraphs(doc, syn))
+            {
+                var texts = nodes.Select(n => n.Value).ToArray();
+                list.Add(new TextParagraph(string.Concat(texts), MonoMask(para, nodes, syn, texts), cls.Main, e.Name));
+            }
+        }
+        return list;
+    }
+
+    /// <summary>Внутренние функции различают разметку по DocKind: Word — w:, PowerPoint — DrawingML a:, Excel — ячейки.</summary>
+    static DocKind Syntax(TextSyntax s) => s switch
+    {
+        TextSyntax.Word => DocKind.Word, TextSyntax.Drawing => DocKind.PowerPoint, _ => DocKind.Excel,
+    };
 
     public static string FixFileName(string fileName, TextFixOptions o) =>
         o.FixDashes && o.RenameFiles && o.DashReplacement != "—" ? fileName.Replace("—", o.DashReplacement) : fileName;
@@ -165,12 +236,16 @@ public static class TextFixer
         if (o.CleanAltText) rep.AltTexts += CleanAlt(p);
         if (!o.AnyText) return;
 
-        XName pName = ParaName(kind);
         var styles = kind == DocKind.Word ? WordStyles.Load(p) : null;
+        var docKind = kind;
 
         foreach (var e in p.Entries.ToList())
         {
-            if (!IsTextPart(e.Name, kind)) continue;
+            if (ClassifyPart(e.Name, docKind) is not { } cls) continue;
+            // дальше «kind» — синтаксис части: диаграмма в документе Word размечена как DrawingML
+            kind = Syntax(cls.Syntax);
+            bool main = cls.Main;
+            XName pName = ParaName(kind);
             XDocument? doc;
             try { doc = p.Xml(e.Name); } catch { continue; }
             if (doc?.Root == null) continue;
@@ -178,7 +253,7 @@ public static class TextFixer
             var rels = new PartRels(p, e.Name);
             bool changed = false;
 
-            if (kind == DocKind.Word && o.RemoveMarkdown)
+            if (kind == DocKind.Word && main && o.RemoveMarkdown)
             {
                 int t = ConvertTables(doc, styles!);
                 if (t > 0) { rep.Tables += t; changed = true; }
@@ -194,7 +269,7 @@ public static class TextFixer
                 bool allMono = mono.All(m => m);
 
                 // 1. абзац целиком — служебная фраза чата
-                if (o.RemoveChatPhrases && WholeChatPhrase(full) is { } phrase && !o.KeepPhrases.Contains(phrase))
+                if (main && o.RemoveChatPhrases && WholeChatPhrase(full) is { } phrase && !o.KeepPhrases.Contains(phrase))
                 {
                     rep.RemovedParagraphs.Add(phrase);
                     RemoveParagraph(para, nodes, kind, pName);
@@ -214,7 +289,7 @@ public static class TextFixer
                 var edits = new List<Edit>();
                 var fmts = new List<Fmt>();
                 int heading = 0;
-                if (o.RemoveChatPhrases)
+                if (main && o.RemoveChatPhrases)
                 {
                     var tail = Signatures.TrailingOffer.Match(full);
                     if (tail.Success && !o.KeepPhrases.Contains(tail.Groups[1].Value.Trim()))
@@ -223,8 +298,8 @@ public static class TextFixer
                         TryAdd(edits, new Edit(tail.Index, full.Length - tail.Index, "", EditKind.Chat));
                     }
                 }
-                if (o.RemoveMarkdown) heading = CollectMarkdown(full, mono, kind, edits, fmts);
-                if (o.FillPlaceholders) CollectPlaceholders(full, props, edits, rep);
+                if (o.RemoveMarkdown) heading = CollectMarkdown(full, mono, kind, edits, fmts, links: main);
+                if (main && o.FillPlaceholders) CollectPlaceholders(full, props, edits, rep);
                 if (o.FixDashes && o.DashReplacement != "—")
                     for (int i = 0; i < full.Length; i++)
                         if (full[i] == '—' && !mono[i]) TryAdd(edits, new Edit(i, 1, o.DashReplacement, EditKind.Dash));
@@ -253,7 +328,7 @@ public static class TextFixer
                         if (en <= s) continue;
                         ApplyFormat(work, s, en, f, kind, styles, rels);
                     }
-                    if (heading > 0) ApplyHeading(para, work, heading, kind, styles);
+                    if (heading > 0) ApplyHeading(para, work, heading, kind, main ? styles : null);
                 }
                 changed = true;
             }
@@ -314,7 +389,7 @@ public static class TextFixer
     }
 
     /// <summary>Собирает правки и оформление. Возвращает уровень заголовка (0 — не заголовок).</summary>
-    static int CollectMarkdown(string s, bool[] mono, DocKind kind, List<Edit> edits, List<Fmt> fmts)
+    static int CollectMarkdown(string s, bool[] mono, DocKind kind, List<Edit> edits, List<Fmt> fmts, bool links)
     {
         int heading = 0;
         var h = MdHeading.Match(s);
@@ -335,8 +410,10 @@ public static class TextFixer
             var url = m.Groups[2].Value;
             if (Overlaps(edits, m.Index, 1) || Overlaps(edits, tail, m.Index + m.Length - tail)) continue;
             TryAdd(edits, new Edit(m.Index, 1, "", EditKind.Markdown));
-            TryAdd(edits, new Edit(tail, m.Index + m.Length - tail, kind == DocKind.Excel ? $" ({url})" : "", EditKind.Markdown));
-            if (kind != DocKind.Excel) fmts.Add(new Fmt(m.Groups[1].Index, tail, FmtKind.Link, url));
+            // гиперссылку можно сделать только в основном тексте; в диаграммах и ячейках — «текст (адрес)»
+            bool asLink = links && kind != DocKind.Excel;
+            TryAdd(edits, new Edit(tail, m.Index + m.Length - tail, asLink ? "" : $" ({url})", EditKind.Markdown));
+            if (asLink) fmts.Add(new Fmt(m.Groups[1].Index, tail, FmtKind.Link, url));
         }
         foreach (Match m in MdBold.Matches(s))
         {

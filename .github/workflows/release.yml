@@ -1,0 +1,38 @@
+name: release
+
+# Новая версия: создать тег vX.Y.Z (например, на странице Releases → Draft a new release).
+# Сборка сама соберёт MetaCleaner.exe и metaclean.exe и приложит их к выпуску.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Test
+        run: dotnet test tests/MetaCleaner.Tests -c Release
+      - name: Publish
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}".TrimStart('v')
+          dotnet publish src/App -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:Version=$v -o dist
+          dotnet publish src/Cli -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:Version=$v -o dist
+          Get-ChildItem dist/*.exe | Get-FileHash -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } | Set-Content dist/SHA256SUMS.txt
+      - name: Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -ne 0) { gh release create $tag --title "MetaCleaner $($tag.TrimStart('v'))" --generate-notes }
+          gh release upload $tag dist/MetaCleaner.exe dist/metaclean.exe dist/SHA256SUMS.txt --clobber

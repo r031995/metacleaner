@@ -43,7 +43,7 @@ public sealed class MainForm : Form
     readonly SplitContainer split;
     readonly FlowLayoutPanel side;
 
-    CheckBox chkApp = null!, chkPlausible = null!, chkBackup = null!, chkOffice = null!;
+    CheckBox chkApp = null!, chkPlausible = null!, chkBackup = null!, chkOffice = null!, chkShowInfo = null!;
     RadioButton rbDateKeep = null!, rbDateSet = null!, rbDateRand = null!, rbOutFolder = null!, rbInPlace = null!;
     DateTimePicker dtCreated = null!, dtModified = null!, dtFrom = null!, dtTo = null!;
     TextBox txtReviewer = null!;
@@ -72,8 +72,12 @@ public sealed class MainForm : Form
         toolbar.Items.Add(new ToolStripSeparator());
         toolbar.Items.Add(Btn("📊  Экспорт в CSV", ExportCsv));
         var saveBtn = Btn("💾  Сохранить изменения", SaveAll);
-        saveBtn.Font = new Font(Font, FontStyle.Bold);
         saveBtn.Alignment = ToolStripItemAlignment.Right;
+        var cleanBtn = Btn("🧹  Очистить всё", CleanAll);
+        cleanBtn.Font = new Font(Font, FontStyle.Bold);
+        cleanBtn.Alignment = ToolStripItemAlignment.Right;
+        cleanBtn.ToolTipText = "Применить настройки справа ко всем файлам и сохранить — одной кнопкой";
+        toolbar.Items.Add(cleanBtn);
         toolbar.Items.Add(saveBtn);
 
         // ---------- строка состояния ----------
@@ -104,7 +108,14 @@ public sealed class MainForm : Form
         tabProps.Controls.Add(gridProps);
         tabProps.Controls.Add(legend);
         var tabFind = new TabPage("Проверка");
+        chkShowInfo = new CheckBox
+        {
+            Text = "Показывать сведения уровня «Инфо» (не следы, просто для справки)", AutoSize = true,
+            Dock = DockStyle.Top, Padding = new Padding(6, 4, 0, 4),
+        };
+        chkShowInfo.CheckedChanged += (_, _) => FillFindings();
         tabFind.Controls.Add(gridFind);
+        tabFind.Controls.Add(chkShowInfo);
         var tabLog = new TabPage("Журнал");
         tabLog.Controls.Add(logBox);
         tabs.TabPages.AddRange(new[] { tabProps, tabFind, tabLog });
@@ -434,6 +445,8 @@ public sealed class MainForm : Form
         s.Controls.Add(Opt("zip", "Даты внутри архива как у Office (1980-01-01)", true,
             "Microsoft Office записывает в архив нулевые даты, а библиотеки-генераторы — реальное время сборки"));
         s.Controls.Add(Opt("utm", "Убрать метки utm_source=chatgpt.com из ссылок", true));
+        s.Controls.Add(Opt("traces", "Убрать путь к шаблону Word и имя принтера", true,
+            "Word хранит путь к шаблону (часто C:\\Users\\Имя\\…), а все программы Office — настройки печати с именем принтера."));
         s.Controls.Add(Opt("zone", "Снять отметку «Загружено из интернета»", true,
             "Скрытый поток Zone.Identifier: Windows хранит в нём адрес, откуда скачан файл"));
         s.Controls.Add(Opt("filetimes", "Даты файла в Windows = даты документа", true));
@@ -591,7 +604,8 @@ public sealed class MainForm : Form
     {
         gridFind.Rows.Clear();
         foreach (var en in entries)
-            foreach (var f in en.Result.Findings.OrderByDescending(f => f.Severity))
+            foreach (var f in en.Result.Findings.Where(f => chkShowInfo.Checked || f.Severity > Severity.Info)
+                         .OrderByDescending(f => f.Severity))
             {
                 int i = gridFind.Rows.Add(System.IO.Path.GetFileName(en.Path), Finding.SeverityName(f.Severity),
                     f.Category, f.Message, f.Fix);
@@ -638,24 +652,24 @@ public sealed class MainForm : Form
 
     // ======================= массовая замена =======================
 
-    void ApplyBulk(List<FileEntry> targets)
+    bool ApplyBulk(List<FileEntry> targets)
     {
         gridProps.EndEdit();
         targets = targets.Where(e => e.Result.Error == null).ToList();
         if (targets.Count == 0)
         {
             MessageBox.Show(this, "Выберите строки (файлы) в таблице «Свойства».", "MetaCleaner");
-            return;
+            return false;
         }
         if (rbDateSet.Checked && dtCreated.Value > dtModified.Value)
         {
             MessageBox.Show(this, "Дата создания позже даты изменения.", "MetaCleaner", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            return;
+            return false;
         }
         if (rbDateRand.Checked && dtTo.Value <= dtFrom.Value.AddHours(2))
         {
             MessageBox.Show(this, "Диапазон дат должен быть больше двух часов.", "MetaCleaner", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            return;
+            return false;
         }
 
         var rnd = new Random();
@@ -712,6 +726,7 @@ public sealed class MainForm : Form
         }
         RefreshPropValues();
         status.Text = $"Изменения применены к {targets.Count} файл(ам). Проверьте таблицу и нажмите «Сохранить изменения».";
+        return true;
     }
 
     void ResetEdits(List<FileEntry> targets)
@@ -808,6 +823,7 @@ public sealed class MainForm : Form
         CleanEmbedded = optionChecks["embedded"].Checked,
         OfficeLikeZip = optionChecks["zip"].Checked,
         StripAiUtm = optionChecks["utm"].Checked,
+        RemoveLocalTraces = optionChecks["traces"].Checked,
         RemoveZoneId = optionChecks["zone"].Checked,
         SetFileTimes = optionChecks["filetimes"].Checked,
         OfficeResave = chkOffice.Checked && chkOffice.Enabled,
@@ -822,6 +838,14 @@ public sealed class MainForm : Form
             CleanAltText = optionChecks["altText"].Checked,
         },
     };
+
+    /// <summary>Одна кнопка: настройки справа — ко всем файлам, затем сохранение.</summary>
+    void CleanAll()
+    {
+        if (entries.Count == 0) { OpenFolder(); return; }
+        if (!ApplyBulk(entries)) return;
+        SaveAll();
+    }
 
     void SaveAll()
     {
@@ -947,6 +971,12 @@ public sealed class MainForm : Form
     {
         SetBusy(false, 0, "");
         int ok = 0, fail = 0;
+        static int CountTraces(InspectResult r) => r.Findings.Count(f => f.Severity >= Severity.Medium);
+        int was = results.Where(x => x.After != null).Sum(x => CountTraces(x.Entry.Result));
+        int now = results.Where(x => x.After != null).Sum(x => CountTraces(x.After!));
+        var leftKinds = results.Where(x => x.After != null)
+            .SelectMany(x => x.After!.Findings.Where(f => f.Severity >= Severity.Medium))
+            .GroupBy(f => f.Message.Split(':')[0]).Select(g => $"• {g.Key} ({g.Count()})").Take(6).ToList();
         foreach (var (en, res, err, after) in results)
         {
             var name = System.IO.Path.GetFileName(en.Path);
@@ -976,17 +1006,27 @@ public sealed class MainForm : Form
                 }
             }
         }
-        Log($"--- Готово: {ok} успешно, {fail} с ошибками ---");
+        Log($"--- Готово: {ok} успешно, {fail} с ошибками. Следов (средний и высокий уровень): было {was} → стало {now} ---");
+        var summary = $"Следов среднего и высокого уровня: было {was} → стало {now}." +
+                      (leftKinds.Count > 0 ? "\n\nОсталось (подробности — во вкладке «Журнал»):\n" + string.Join("\n", leftKinds) : "");
         tabs.SelectedIndex = 2;
 
-        if (o.InPlace) { RefreshAll(); return; }
+        if (o.InPlace)
+        {
+            RefreshAll();
+            if (ok > 0)
+                MessageBox.Show(this, $"Готово: {ok} файл(ов) перезаписано" + (fail > 0 ? $", ошибок: {fail}" : "") + ".\n\n" + summary,
+                    "MetaCleaner", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
         RefreshAll();
         if (ok == 0) return;
         var outDirs = results.Where(r => r.Res != null).Select(r => System.IO.Path.Combine(r.Entry.Root, o.OutputFolderName))
             .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         var ans = MessageBox.Show(this,
             $"Готово: {ok} файл(ов) сохранено в «{o.OutputFolderName}»" + (fail > 0 ? $", ошибок: {fail}" : "") +
-            ".\n\nДа — загрузить очищенные копии в таблицу для проверки.\nНет — открыть папку в проводнике.",
+            ".\n\n" + summary +
+            "\n\nДа — загрузить очищенные копии в таблицу для проверки.\nНет — открыть папку в проводнике.",
             "MetaCleaner", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Information);
         if (ans == DialogResult.Yes)
         {

@@ -48,6 +48,7 @@ public static class Inspector
         CheckLinks(p, res);
         CheckContent(p, res);
         CheckText(p, res);
+        Traces.Inspect(p, res);
     }
 
     static void Add(InspectResult r, Severity s, string cat, string msg, string fix) =>
@@ -320,56 +321,18 @@ public static class Inspector
 
     // ---------------- текст ----------------
 
-    public static List<string> ExtractParagraphs(OoxmlPackage p, DocKind kind)
-    {
-        var list = new List<string>();
-        foreach (var e in p.Entries)
-        {
-            var n = e.Name.ToLowerInvariant();
-            bool take = kind switch
-            {
-                DocKind.Word => n.StartsWith("word/") && n.EndsWith(".xml") &&
-                                (n.Contains("document") || n.Contains("header") || n.Contains("footer") ||
-                                 n.Contains("footnotes") || n.Contains("endnotes") || n.Contains("comments.xml")),
-                DocKind.PowerPoint => (n.StartsWith("ppt/slides/slide") || n.StartsWith("ppt/notesslides/")) && n.EndsWith(".xml"),
-                _ => n == "xl/sharedstrings.xml" || (n.StartsWith("xl/comments") && n.EndsWith(".xml")),
-            };
-            if (!take) continue;
-            XDocument? x;
-            try { x = p.Xml(e.Name); } catch { continue; }
-            if (x?.Root == null) continue;
-            switch (kind)
-            {
-                case DocKind.Word:
-                    foreach (var para in x.Root.Descendants(w + "p"))
-                        list.Add(string.Concat(para.Descendants(w + "t").Select(t => t.Value)));
-                    break;
-                case DocKind.PowerPoint:
-                    foreach (var para in x.Root.Descendants(a + "p"))
-                        list.Add(string.Concat(para.Descendants(a + "t").Select(t => t.Value)));
-                    break;
-                default:
-                    foreach (var si in x.Root.Descendants().Where(el => el.Name.LocalName is "si" or "comment"))
-                        list.Add(string.Concat(si.Descendants().Where(t => t.Name.LocalName == "t").Select(t => t.Value)));
-                    break;
-            }
-        }
-        return list.Where(s => s.Trim() != "").ToList();
-    }
-
     static void CheckText(OoxmlPackage p, InspectResult r)
     {
         const string cat = "Текст";
-        var paras = ExtractParagraphs(p, r.Kind);
-        if (paras.Count == 0) return;
+        // те же части и абзацы, что правит TextFixer: предупреждение о том, что программа не исправляет,
+        // осталось бы и после чистки
+        var all = TextFixer.ReadText(p, r.Kind).Where(t => t.Text.Trim() != "").ToList();
+        if (all.Count == 0) return;
+        var main = all.Where(t => t.Main).Select(t => t.Text).ToList();
 
-        static bool IsChat(string t)
-        {
-            var s = t.Trim();
-            return (s.Length < 400 && Signatures.ChatPreamble.IsMatch(s)) || Signatures.TrailingOffer.IsMatch(t);
-        }
+        static bool IsChat(string t) => TextFixer.WholeChatPhrase(t) != null || TextFixer.TrailingChatPhrase(t) != null;
 
-        void Rule(Func<string, bool> test, Severity s, string what, string fix)
+        void Rule(IEnumerable<string> paras, Func<string, bool> test, Severity s, string what, string fix)
         {
             var hits = paras.Where(test).ToList();
             if (hits.Count == 0) return;
@@ -377,16 +340,21 @@ public static class Inspector
             Add(r, s, cat, $"{what}: {hits.Count} абз. Например: {ex}", fix);
         }
 
-        Rule(IsChat, Severity.Medium, "Служебные фразы чата (удаляются абзац или последнее предложение)", FixText);
-        Rule(t => !IsChat(t) && Signatures.AiPhrases.IsMatch(t), Severity.Medium, "Упоминания ИИ и типичные фразы ответов", Manual);
-        Rule(t => Signatures.Placeholder.IsMatch(t), Severity.Medium,
+        Rule(main, IsChat, Severity.Medium, "Служебные фразы чата (удаляются после подтверждения)", FixText);
+        Rule(main, t => !IsChat(t) && Signatures.AiPhrases.IsMatch(t), Severity.Medium, "Упоминания ИИ и типичные фразы ответов", Manual);
+        Rule(main, t => Signatures.Placeholder.IsMatch(t), Severity.Medium,
             "Незаполненные шаблоны вида [Ваше имя] (имя, организация и дата подставляются из свойств)", FixText);
-        Rule(t => Signatures.Markdown.IsMatch(t), Severity.Low, "Остатки разметки Markdown (**, ##, ```, `код`)", FixText);
-        Rule(t => Signatures.Emoji.IsMatch(t), Severity.Low, "Эмодзи в тексте", Manual);
+        Rule(all.Where(t => !t.Mono.Any(m => m)).Select(t => t.Text), t => Signatures.Markdown.IsMatch(t), Severity.Low,
+            "Остатки разметки Markdown (**, ##, ```, `код`)", FixText);
+        Rule(main, t => Signatures.Emoji.IsMatch(t), Severity.Low, "Эмодзи в тексте", Manual);
 
-        int dashes = paras.Sum(t => t.Count(ch => ch == '—'));
+        int dashes = all.Sum(t => t.FixableDashes);
         if (dashes > 0)
-            Add(r, Severity.Info, cat, $"Длинных тире «—»: {dashes} (заменяются на «–» или «-»)", FixText);
+        {
+            int extra = all.Where(t => !t.Main).Sum(t => t.FixableDashes);
+            Add(r, Severity.Info, cat, $"Длинных тире «—»: {dashes}" +
+                (extra > 0 ? $", из них {extra} в диаграммах, SmartArt и макетах" : "") + " (заменяются на «–» или «-»)", FixText);
+        }
     }
 
     // ---------------- отметка загрузки ----------------
