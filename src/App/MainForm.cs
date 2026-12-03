@@ -388,12 +388,13 @@ public sealed class MainForm : Form
         dashRow.Controls.AddRange(new Control[] { chkDash, cmbDash });
         tx.Controls.Add(dashRow);
         tx.Controls.Add(Opt("textRename", "    …и в именах файлов", true));
-        tx.Controls.Add(Opt("textMd", "Убрать разметку Markdown (**, ##, ```, `код`)", true,
-            "Звёздочки и решётки удаляются, сам текст и его форматирование остаются. " +
-            "Строки «* пункт» превращаются в «– пункт», строки-разделители ``` и --- удаляются."));
-        tx.Controls.Add(Opt("textChat", "Удалить служебные фразы чата", true,
-            "Абзацы целиком вида «Конечно! Вот обновлённый вариант…», «Надеюсь, это поможет», " +
-            "«Если хотите, я могу…». Каждый удалённый абзац записывается в журнал."));
+        tx.Controls.Add(Opt("textMd", "Превратить разметку Markdown в оформление (**, ##, `код`, ссылки, таблицы)", true,
+            "**текст** становится полужирным, `код` — моноширинным, # Заголовок получает стиль заголовка, " +
+            "[текст](адрес) — гиперссылкой, строки «| a | b |» — таблицей Word. Строки «* пункт» превращаются " +
+            "в «– пункт», разделители ``` и --- удаляются. Текст, набранный моноширинным шрифтом (код), не меняется."));
+        tx.Controls.Add(Opt("textChat", "Удалить служебные фразы чата (с подтверждением)", true,
+            "Абзацы вида «Конечно! Вот обновлённый вариант…», «Надеюсь, это поможет», «Если хотите, я могу…». " +
+            "Перед сохранением программа покажет список найденного: снимите галочки с того, что нужно оставить."));
         tx.Controls.Add(Opt("textPh", "Заполнить [Ваше имя], [Организация], [Дата] из свойств", true,
             "Имя — из поля «Автор», организация — из «Организация», дата — из «Изменён». " +
             "Шаблоны без подходящих данных остаются и перечисляются в журнале."));
@@ -410,7 +411,9 @@ public sealed class MainForm : Form
         var s = Table(1);
         rbOutFolder = new RadioButton { Text = "Сохранять копии в подпапку «cleaned»", Checked = true, AutoSize = true };
         rbInPlace = new RadioButton { Text = "Перезаписывать исходные файлы", AutoSize = true };
-        chkBackup = Opt("backup", "    делать резервную копию .bak", true);
+        chkBackup = Opt("backup", "    делать резервную копию (в папку программы)", true,
+            "Копии кладутся не рядом с документами, а в " + SaveOptions.DefaultBackupFolder +
+            " — чтобы файл со старыми метаданными случайно не ушёл вместе с папкой.");
         rbInPlace.CheckedChanged += (_, _) => chkBackup.Enabled = rbInPlace.Checked;
         chkBackup.Enabled = false;
         var modeBox = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, AutoSize = true, WrapContents = false };
@@ -844,11 +847,20 @@ public sealed class MainForm : Form
 
         var o = CollectOptions();
         var where = o.InPlace
-            ? (o.MakeBackup ? "Исходные файлы будут перезаписаны (с резервными копиями .bak)." : "Исходные файлы будут перезаписаны БЕЗ резервных копий.")
+            ? (o.MakeBackup
+                ? $"Исходные файлы будут перезаписаны. Резервные копии — в папке {SaveOptions.DefaultBackupFolder}."
+                : "Исходные файлы будут перезаписаны БЕЗ резервных копий.")
             : "Очищенные копии будут сохранены в подпапку «cleaned». Исходные файлы не изменятся.";
         var extra = o.OfficeResave ? "\n\nФайлы будут пересохранены через Microsoft Office — закройте их в Office перед продолжением." : "";
         if (MessageBox.Show(this, $"Сохранить {targets.Count} файл(ов)?\n\n{where}{extra}", "MetaCleaner",
                 MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+
+        if (o.Text.RemoveChatPhrases)
+        {
+            var keep = ConfirmChatPhrases(targets);
+            if (keep == null) return;
+            o.Text.KeepPhrases = keep;
+        }
 
         var jobs = targets.Select(e => (Entry: e, Props: e.Edited.Clone())).ToList();
         var results = new List<(FileEntry Entry, SaveResult? Res, string? Error, InspectResult? After)>();
@@ -879,6 +891,56 @@ public sealed class MainForm : Form
         thread.SetApartmentState(ApartmentState.STA); // нужно для автоматизации Office
         thread.IsBackground = true;
         thread.Start();
+    }
+
+    /// <summary>
+    /// Показывает найденные служебные фразы чата. Отмеченные будут удалены, с остальных
+    /// пользователь снимает галочки. Возвращает фразы, которые нужно оставить, или null — отмена.
+    /// </summary>
+    HashSet<string>? ConfirmChatPhrases(List<FileEntry> targets)
+    {
+        var found = new List<(string File, string Phrase)>();
+        foreach (var en in targets)
+        {
+            try
+            {
+                foreach (var ph in TextFixer.FindChatPhrases(en.Path))
+                    found.Add((System.IO.Path.GetFileName(en.Path), ph));
+            }
+            catch { /* файл не читается — ошибка будет показана при сохранении */ }
+        }
+        var keep = new HashSet<string>(StringComparer.Ordinal);
+        if (found.Count == 0) return keep;
+
+        using var f = new Form
+        {
+            Text = "Служебные фразы чата", Width = 900, Height = 520, StartPosition = FormStartPosition.CenterParent,
+            MinimizeBox = false, Font = Font,
+        };
+        var info = new Label
+        {
+            Dock = DockStyle.Top, Height = 44, Padding = new Padding(8, 8, 8, 0),
+            Text = "Отмеченные фразы будут удалены. Снимите галочку с того, что на самом деле нужно в тексте " +
+                   "(например, задание для студентов).",
+        };
+        var list = new CheckedListBox { Dock = DockStyle.Fill, CheckOnClick = true, HorizontalScrollbar = true };
+        foreach (var (file, ph) in found) list.Items.Add($"{file}:  «{ph}»", true);
+        var buttons = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 40, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(6) };
+        var ok = new Button { Text = "Продолжить", DialogResult = DialogResult.OK, AutoSize = true };
+        var cancel = new Button { Text = "Отмена", DialogResult = DialogResult.Cancel, AutoSize = true };
+        var none = new Button { Text = "Снять все", AutoSize = true };
+        none.Click += (_, _) => { for (int i = 0; i < list.Items.Count; i++) list.SetItemChecked(i, false); };
+        buttons.Controls.AddRange(new Control[] { ok, cancel, none });
+        f.Controls.Add(list);
+        f.Controls.Add(info);
+        f.Controls.Add(buttons);
+        f.AcceptButton = ok;
+        f.CancelButton = cancel;
+        if (f.ShowDialog(this) != DialogResult.OK) return null;
+
+        for (int i = 0; i < found.Count; i++)
+            if (!list.GetItemChecked(i)) keep.Add(found[i].Phrase);
+        return keep;
     }
 
     void SaveDone(List<(FileEntry Entry, SaveResult? Res, string? Error, InspectResult? After)> results, SaveOptions o)
